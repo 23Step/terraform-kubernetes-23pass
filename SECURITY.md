@@ -15,3 +15,8 @@ Please include reproduction steps, affected module path/version, and potential i
 - **State-free secret support**: Pass `existing_secret_name` (from External Secrets Operator, Sealed Secrets, or Kubernetes Secrets Store CSI Driver) so `PASS23_SECRET_KEY` never enters Terraform state.
 - **Cluster-internal exposure**: `23pass-authd` is exposed strictly via a `ClusterIP` Service (`port 2323`), never `LoadBalancer` or `NodePort`, with optional `NetworkPolicy` restricting TCP `2323` ingress strictly to your ingress controller or service mesh proxy pods.
 - **Locked proxy mode & spoof stripping**: `PASS23_LOCK_PROXY_MODE` is pinned to `"true"`, and `modules/proxy-ingress` generates spoof-safe NGINX, Traefik, and Istio/Envoy configurations.
+
+## Testing & CI Security
+
+- **Zero-secret fork-safe CI (`.github/workflows/ci.yml`)**: Runs exclusively on `push` (`main` / `v*` tags) and `pull_request` (never `pull_request_target`) with `permissions: { contents: read }`, `persist-credentials: false`, and zero cloud or registry secrets. Executes `terraform fmt`, `terraform validate`, `tflint`, `terraform test`, `tofu test`, and an ephemeral real Kubernetes (`kind`) cluster E2E job (`e2e-kind-cluster`) verifying Restricted PSS enforcement, live `23pass-authd` HTTP gating, zero drift, and clean destroy.
+- **Supply-chain hardening**: Every GitHub Action in `.github/workflows/` is pinned to an immutable full commit SHA rather than floating version tags, and workflows never interpolate untrusted expressions directly inside shell `run:` scripts.

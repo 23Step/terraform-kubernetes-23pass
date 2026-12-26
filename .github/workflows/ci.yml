@@ -1,4 +1,4 @@
-name: Validate Terraform & OpenTofu Modules
+name: CI & Zero-Secret E2E
 
 on:
   push:
@@ -10,16 +10,23 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   terraform:
-    name: Terraform fmt & validate
+    name: Terraform fmt, validate & test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
           terraform_version: "1.10.5"
           terraform_wrapper: false
@@ -41,15 +48,24 @@ jobs:
             (cd "${dir}" && terraform init -backend=false -input=false && terraform validate)
           done
 
+      - name: Run Terraform tests
+        run: |
+          set -euo pipefail
+          terraform init -backend=false -input=false
+          terraform test
+
   tflint:
     name: TFLint
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup TFLint
-        uses: terraform-linters/setup-tflint@v4
+        uses: terraform-linters/setup-tflint@90f302c255ef959cbfb4bd10581afecdb7ece3e6 # v4
         with:
           tflint_version: latest
 
@@ -60,14 +76,17 @@ jobs:
         run: tflint --recursive --config "$(pwd)/.tflint.hcl"
 
   opentofu:
-    name: OpenTofu validate
+    name: OpenTofu validate & test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup OpenTofu
-        uses: opentofu/setup-opentofu@v1
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
         with:
           tofu_version: "1.9.0"
           tofu_wrapper: false
@@ -85,3 +104,406 @@ jobs:
             echo "=== OpenTofu validating ${dir} ==="
             (cd "${dir}" && tofu init -backend=false -input=false && tofu validate)
           done
+
+      - name: Run OpenTofu tests
+        run: |
+          set -euo pipefail
+          tofu init -backend=false -input=false
+          tofu test
+
+  e2e-kind-cluster:
+    name: E2E Real Kubernetes (kind) Cluster
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      - name: Create ephemeral kind Kubernetes cluster
+        uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1
+        with:
+          cluster_name: pass23-e2e
+          wait: 120s
+
+      - name: Deploy in-cluster TLS mock 23Pass policy server and load authd image
+        run: |
+          set -euo pipefail
+          WORKDIR="${RUNNER_TEMP}/e2e-mock"
+          mkdir -p "${WORKDIR}"
+
+          # 1. Generate ephemeral CA + server certificate for mock-23pass.pass23-mock.svc.cluster.local
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "${WORKDIR}/ca.key" \
+            -out "${WORKDIR}/ca.pem" \
+            -days 1 \
+            -subj "/CN=23Pass E2E Mock CA"
+
+          cat > "${WORKDIR}/san.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          req_extensions = v3_req
+          prompt = no
+          [dn]
+          CN = mock-23pass.pass23-mock.svc.cluster.local
+          [v3_req]
+          subjectAltName = DNS:mock-23pass.pass23-mock.svc.cluster.local,DNS:mock-23pass.pass23-mock.svc,DNS:mock-23pass
+          EOF
+
+          openssl req -newkey rsa:2048 -nodes \
+            -keyout "${WORKDIR}/tls.key" \
+            -out "${WORKDIR}/tls.csr" \
+            -config "${WORKDIR}/san.cnf"
+
+          openssl x509 -req \
+            -in "${WORKDIR}/tls.csr" \
+            -CA "${WORKDIR}/ca.pem" \
+            -CAkey "${WORKDIR}/ca.key" \
+            -CAcreateserial \
+            -out "${WORKDIR}/tls.crt" \
+            -days 1 \
+            -extensions v3_req \
+            -extfile "${WORKDIR}/san.cnf"
+
+          # 2. Wrap the real ghcr.io/23step/23pass-authd:latest image with ONLY the ephemeral E2E CA cert
+          cat > "${WORKDIR}/Dockerfile" <<'EOF'
+          FROM ghcr.io/23step/23pass-authd:latest
+          USER root
+          COPY ca.pem /etc/ssl/certs/e2e-mock-ca.pem
+          RUN chmod 0644 /etc/ssl/certs/e2e-mock-ca.pem
+          USER node
+          ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/e2e-mock-ca.pem
+          EOF
+
+          docker build -t pass23-authd-e2e:ci "${WORKDIR}"
+          kind load docker-image pass23-authd-e2e:ci --name pass23-e2e
+
+          # 3. Deploy the in-cluster Node 22 HTTPS mock 23Pass policy server in namespace pass23-mock
+          cat > "${WORKDIR}/mock-server.mjs" <<'EOF'
+          import https from 'node:https';
+          import fs from 'node:fs';
+
+          const expectedSecret = process.env.MOCK_SECRET_KEY;
+          const policy = {
+            version: 1,
+            site_key: 'pk_test_kind_e2e',
+            hostname: 'app.e2e.example.com.au',
+            display_name: '23Pass Kind E2E App',
+            status: 'active',
+            mode: 'enforce',
+            route_strategy: 'protect_listed',
+            protected_routes: [
+              {
+                pattern: '/admin/*',
+                methods: [],
+                gate_policy: 'all_traffic',
+                min_identity_strength: 'standard',
+              },
+            ],
+            gate_policy: 'foreign_only',
+            min_identity_strength: 'standard',
+            session_ttl_days: 30,
+            block_au_vpns: true,
+            allow_verified_bots: false,
+            fail_open: false,
+            allowed_bot_categories: [],
+            bypass_paths: ['/public'],
+            ip_allowlist: [],
+            auth_origin: 'https://mock-23pass.pass23-mock.svc.cluster.local',
+            jwks: { keys: [] },
+            au_vpn_asns: [],
+            updated_at: new Date().toISOString(),
+          };
+
+          const server = https.createServer(
+            {
+              key: fs.readFileSync('/tls/tls.key'),
+              cert: fs.readFileSync('/tls/tls.crt'),
+            },
+            (req, res) => {
+              if (req.url === '/healthz') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: true }));
+                return;
+              }
+              if (req.url === '/api/v1/policy') {
+                if (req.headers.authorization !== `Bearer ${expectedSecret}`) {
+                  res.writeHead(401, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({ error: 'unauthorized' }));
+                  return;
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json', ETag: '"kind-e2e-v1"' });
+                res.end(JSON.stringify(policy));
+                return;
+              }
+              res.writeHead(404);
+              res.end('not found');
+            },
+          );
+
+          server.listen(8443, '0.0.0.0', () => {
+            console.log('Mock 23Pass TLS policy server listening on :8443');
+          });
+          EOF
+
+          kubectl create namespace pass23-mock
+          kubectl -n pass23-mock create configmap mock-policy-server \
+            --from-file=mock-server.mjs="${WORKDIR}/mock-server.mjs"
+          kubectl -n pass23-mock create secret tls mock-policy-tls \
+            --cert="${WORKDIR}/tls.crt" \
+            --key="${WORKDIR}/tls.key"
+
+          kubectl -n pass23-mock apply -f - <<'EOF'
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: mock-23pass
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app: mock-23pass
+            template:
+              metadata:
+                labels:
+                  app: mock-23pass
+              spec:
+                containers:
+                  - name: mock-23pass
+                    image: pass23-authd-e2e:ci
+                    imagePullPolicy: Never
+                    command: ["node", "/mock/mock-server.mjs"]
+                    env:
+                      - name: MOCK_SECRET_KEY
+                        value: "sk_test_kind_e2e_secret_0123456789abcdef"
+                    ports:
+                      - containerPort: 8443
+                    volumeMounts:
+                      - name: script
+                        mountPath: /mock
+                        readOnly: true
+                      - name: tls
+                        mountPath: /tls
+                        readOnly: true
+                    readinessProbe:
+                      httpGet:
+                        path: /healthz
+                        port: 8443
+                        scheme: HTTPS
+                      initialDelaySeconds: 2
+                      periodSeconds: 3
+                volumes:
+                  - name: script
+                    configMap:
+                      name: mock-policy-server
+                  - name: tls
+                    secret:
+                      secretName: mock-policy-tls
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: mock-23pass
+          spec:
+            type: ClusterIP
+            selector:
+              app: mock-23pass
+            ports:
+              - name: https
+                port: 443
+                targetPort: 8443
+                protocol: TCP
+          EOF
+
+          kubectl -n pass23-mock rollout status deployment/mock-23pass --timeout=120s
+
+      - name: Apply root Terraform module to live kind cluster
+        env:
+          MODULE_DIR: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          TF_DIR="${RUNNER_TEMP}/e2e-k8s"
+          mkdir -p "${TF_DIR}"
+
+          cat > "${TF_DIR}/main.tf" <<EOF
+          terraform {
+            required_version = ">= 1.6.0"
+            required_providers {
+              kubernetes = {
+                source  = "hashicorp/kubernetes"
+                version = ">= 2.30.0, < 4.0.0"
+              }
+            }
+          }
+
+          provider "kubernetes" {
+            config_path = pathexpand("~/.kube/config")
+          }
+
+          module "pass23_e2e" {
+            source = "${MODULE_DIR}"
+
+            enable_authd_sidecar        = true
+            enable_proxy_ingress        = true
+            enable_network_policy       = true
+            create_namespace            = true
+            namespace                   = "pass23-e2e"
+            name                        = "pass23-authd"
+            replicas                    = 1
+            image                       = "pass23-authd-e2e:ci"
+            image_pull_policy           = "Never"
+            pass23_site_key             = "pk_test_kind_e2e"
+            pass23_secret_key           = "sk_test_kind_e2e_secret_0123456789abcdef"
+            pass23_auth_origin          = "https://mock-23pass.pass23-mock.svc.cluster.local"
+            pass23_trusted_geo_provider = "edge"
+            pass23_proxy_type           = "nginx"
+            pass23_proxy_mode           = "standard"
+            ingress_hosts               = ["app.e2e.example.com.au"]
+            ingress_class_name          = "nginx"
+          }
+          EOF
+
+          cd "${TF_DIR}"
+          terraform init -input=false
+          terraform apply -auto-approve -input=false
+
+      - name: Verify live Kubernetes resources and Restricted PSS hardening
+        run: |
+          set -euo pipefail
+          kubectl -n pass23-e2e rollout status deployment/pass23-authd --timeout=120s
+
+          POD_JSON=$(kubectl -n pass23-e2e get pods -l app.kubernetes.io/instance=pass23-authd -o json)
+          echo "${POD_JSON}" | jq -e '.items | length == 1' >/dev/null
+          echo "${POD_JSON}" | jq -e '.items[0].spec.automountServiceAccountToken == false' >/dev/null
+          echo "${POD_JSON}" | jq -e '.items[0].spec.securityContext.runAsNonRoot == true' >/dev/null
+          echo "${POD_JSON}" | jq -e '.items[0].spec.securityContext.seccompProfile.type == "RuntimeDefault"' >/dev/null
+          echo "${POD_JSON}" | jq -e '.items[0].spec.containers[0].securityContext.runAsNonRoot == true' >/dev/null
+          echo "${POD_JSON}" | jq -e '.items[0].spec.containers[0].securityContext.readOnlyRootFilesystem == true' >/dev/null
+          echo "${POD_JSON}" | jq -e '.items[0].spec.containers[0].securityContext.allowPrivilegeEscalation == false' >/dev/null
+          echo "${POD_JSON}" | jq -e '.items[0].spec.containers[0].securityContext.capabilities.drop == ["ALL"]' >/dev/null
+          echo "${POD_JSON}" | jq -e '.items[0].spec.containers[0].securityContext.seccompProfile.type == "RuntimeDefault"' >/dev/null
+
+          kubectl -n pass23-e2e get service pass23-authd -o json | jq -e '
+            .spec.type == "ClusterIP" and .spec.ports[0].port == 2323
+          ' >/dev/null
+
+          kubectl -n pass23-e2e get networkpolicy pass23-authd -o json | jq -e '
+            (.spec.policyTypes | index("Ingress") != null) and
+            (.spec.policyTypes | index("Egress") != null) and
+            (.spec.egress | any(.to[]?.ipBlock?.except? // [] | index("169.254.169.254/32") != null))
+          ' >/dev/null
+
+          kubectl -n pass23-e2e get ingress pass23-authd-callback -o json | jq -e '
+            .spec.ingressClassName == "nginx" and
+            .spec.rules[0].host == "app.e2e.example.com.au" and
+            .spec.rules[0].http.paths[0].path == "/__23pass/callback" and
+            .spec.rules[0].http.paths[0].pathType == "Exact" and
+            .spec.rules[0].http.paths[0].backend.service.name == "pass23-authd" and
+            .spec.rules[0].http.paths[0].backend.service.port.number == 2323
+          ' >/dev/null
+
+          echo "All Kubernetes resource and Restricted PSS checks passed."
+
+      - name: Verify live 23pass-authd HTTP enforcement via port-forward
+        run: |
+          set -euo pipefail
+          kubectl -n pass23-e2e port-forward svc/pass23-authd 12323:2323 >/tmp/pf.log 2>&1 &
+          PF_PID=$!
+          trap 'kill "${PF_PID}" >/dev/null 2>&1 || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:12323/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          # 1. GET /healthz -> 200
+          HEALTHZ_CODE=$(curl -sS -o /tmp/healthz.json -w "%{http_code}" http://127.0.0.1:12323/healthz)
+          test "${HEALTHZ_CODE}" -eq 200
+          jq -e '.ok == true and .policy_synced == true' /tmp/healthz.json >/dev/null
+
+          # 2. GET /readyz -> 200
+          READYZ_CODE=$(curl -sS -o /tmp/readyz.json -w "%{http_code}" http://127.0.0.1:12323/readyz)
+          test "${READYZ_CODE}" -eq 200
+          jq -e '.ready == true and .policy_synced == true' /tmp/readyz.json >/dev/null
+
+          # 3. GET /check for /public -> 200 and strips spoofed X-23Pass-Verified / X-23Pass-User-Id
+          PUBLIC_CODE=$(curl -sS -D /tmp/public.hdr -o /dev/null -w "%{http_code}" \
+            -H "X-Original-URI: /public" \
+            -H "X-Original-Method: GET" \
+            -H "X-Forwarded-Host: app.e2e.example.com.au" \
+            -H "X-Forwarded-Proto: https" \
+            -H "X-23Pass-Verified: true" \
+            -H "X-23Pass-User-Id: spoofed-admin" \
+            http://127.0.0.1:12323/check)
+          test "${PUBLIC_CODE}" -eq 200
+          grep -iE "^x-23pass-verified: 0\r?$" /tmp/public.hdr
+          ! grep -iq "spoofed-admin" /tmp/public.hdr
+
+          # 4. GET /check for /admin/secret (browser) -> 302 redirect to /verify
+          ADMIN_BROWSER_CODE=$(curl -sS -D /tmp/admin-browser.hdr -o /dev/null -w "%{http_code}" \
+            -H "X-Original-URI: /admin/secret" \
+            -H "X-Original-Method: GET" \
+            -H "X-Forwarded-Host: app.e2e.example.com.au" \
+            -H "X-Forwarded-Proto: https" \
+            -H "Accept: text/html" \
+            -H "Sec-Fetch-Mode: navigate" \
+            http://127.0.0.1:12323/check)
+          test "${ADMIN_BROWSER_CODE}" -eq 302
+          grep -iE "^location: https://mock-23pass\.pass23-mock\.svc\.cluster\.local/verify\?" /tmp/admin-browser.hdr
+
+          # 5. GET /check?mode=nginx for /admin/secret -> still 302 (PASS23_LOCK_PROXY_MODE=true)
+          LOCKED_CODE=$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "X-Original-URI: /admin/secret" \
+            -H "X-Original-Method: GET" \
+            -H "X-Forwarded-Host: app.e2e.example.com.au" \
+            -H "X-Forwarded-Proto: https" \
+            -H "Accept: text/html" \
+            -H "Sec-Fetch-Mode: navigate" \
+            "http://127.0.0.1:12323/check?mode=nginx")
+          test "${LOCKED_CODE}" -eq 302
+
+          # 6. GET /check for /admin/secret (API JSON) -> 401
+          ADMIN_API_CODE=$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "X-Original-URI: /admin/secret" \
+            -H "X-Original-Method: GET" \
+            -H "X-Forwarded-Host: app.e2e.example.com.au" \
+            -H "X-Forwarded-Proto: https" \
+            -H "Accept: application/json" \
+            http://127.0.0.1:12323/check)
+          test "${ADMIN_API_CODE}" -eq 401
+
+          # 7. GET /_23pass_auth_nginx for /admin/secret -> 401 + X-23Pass-Redirect header
+          NGINX_CODE=$(curl -sS -D /tmp/nginx.hdr -o /tmp/nginx.json -w "%{http_code}" \
+            -H "X-Original-URI: /admin/secret" \
+            -H "X-Original-Method: GET" \
+            -H "X-Forwarded-Host: app.e2e.example.com.au" \
+            -H "X-Forwarded-Proto: https" \
+            -H "Accept: text/html" \
+            -H "Sec-Fetch-Mode: navigate" \
+            http://127.0.0.1:12323/_23pass_auth_nginx)
+          test "${NGINX_CODE}" -eq 401
+          grep -iE "^x-23pass-action: redirect\r?$" /tmp/nginx.hdr
+          grep -iE "^x-23pass-redirect: https://mock-23pass\.pass23-mock\.svc\.cluster\.local/verify\?" /tmp/nginx.hdr
+
+          echo "All live 23pass-authd HTTP enforcement assertions passed!"
+
+      - name: Verify zero Terraform drift and clean destroy
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/e2e-k8s"
+          terraform plan -detailed-exitcode -input=false
+          terraform destroy -auto-approve -input=false
+          if kubectl get namespace pass23-e2e >/dev/null 2>&1; then
+            echo "Expected namespace pass23-e2e to be deleted after terraform destroy"
+            exit 1
+          fi
+          echo "Zero drift verified and clean destroy completed."

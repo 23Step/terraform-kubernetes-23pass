@@ -77,6 +77,11 @@ module "proxy_ingress" {
 - [`examples/nginx-ingress`](examples/nginx-ingress) — NGINX Ingress Controller setup with `NetworkPolicy`, callback Ingress, and `auth_request` annotations
 - [`examples/existing-secret`](examples/existing-secret) — State-free secret setup using an `existing_secret_name` synced by External Secrets Operator / Sealed Secrets
 
+## Testing & CI Security
+
+- **Local unit & contract tests**: Run `terraform init -backend=false && terraform test` (or `tofu test`) to verify root toggles, Restricted PSS pod/container security contexts, secret mutual exclusion, automatic PDB creation, `NetworkPolicy` metadata egress blocking, and NGINX/Traefik/Istio outputs via inline mocked providers.
+- **Fork-safe CI + real `kind` cluster E2E (`.github/workflows/ci.yml`)**: Runs on `push` and `pull_request` with zero secrets, read-only `contents: read` permissions, `persist-credentials: false`, and full commit SHA-pinned Actions. Spins up an ephemeral `kind` cluster, deploys an in-cluster TLS mock 23Pass policy server, runs a real `terraform apply`, verifies Restricted PSS + live `/healthz`, `/readyz`, `/check`, `/_23pass_auth_nginx` enforcement and spoofed header stripping, checks zero drift (`terraform plan -detailed-exitcode`), and runs `terraform destroy`.
+
 ## 23Step Official Terraform & OpenTofu Modules
 
 | Repository | Registry Source | Site Guard (Route Guard) | 3FA Login & Enterprise SSO |
