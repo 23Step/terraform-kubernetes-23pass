@@ -429,11 +429,13 @@ jobs:
           HEALTHZ_CODE=$(curl -sS -o /tmp/healthz.json -w "%{http_code}" http://127.0.0.1:12323/healthz)
           test "${HEALTHZ_CODE}" -eq 200
           jq -e '.ok == true and .policy_synced == true' /tmp/healthz.json >/dev/null
+          echo "PASS /healthz (200, policy_synced=true)"
 
           # 2. GET /readyz -> 200
           READYZ_CODE=$(curl -sS -o /tmp/readyz.json -w "%{http_code}" http://127.0.0.1:12323/readyz)
           test "${READYZ_CODE}" -eq 200
           jq -e '.ready == true and .policy_synced == true' /tmp/readyz.json >/dev/null
+          echo "PASS /readyz (200, ready=true)"
 
           # 3. GET /check for /public -> 200 and strips spoofed X-23Pass-Verified / X-23Pass-User-Id
           PUBLIC_CODE=$(curl -sS -D /tmp/public.hdr -o /dev/null -w "%{http_code}" \
@@ -445,8 +447,9 @@ jobs:
             -H "X-23Pass-User-Id: spoofed-admin" \
             http://127.0.0.1:12323/check)
           test "${PUBLIC_CODE}" -eq 200
-          grep -iE "^x-23pass-verified: 0\r?$" /tmp/public.hdr
-          ! grep -iq "spoofed-admin" /tmp/public.hdr
+          tr -d '\r' < /tmp/public.hdr | grep -iqE "^x-23pass-verified: 0$"
+          ! tr -d '\r' < /tmp/public.hdr | grep -iq "spoofed-admin"
+          echo "PASS /check /public (200, spoofed headers stripped)"
 
           # 4. GET /check for /admin/secret (browser) -> 302 redirect to /verify
           ADMIN_BROWSER_CODE=$(curl -sS -D /tmp/admin-browser.hdr -o /dev/null -w "%{http_code}" \
@@ -458,7 +461,8 @@ jobs:
             -H "Sec-Fetch-Mode: navigate" \
             http://127.0.0.1:12323/check)
           test "${ADMIN_BROWSER_CODE}" -eq 302
-          grep -iE "^location: https://mock-23pass\.pass23-mock\.svc\.cluster\.local/verify\?" /tmp/admin-browser.hdr
+          tr -d '\r' < /tmp/admin-browser.hdr | grep -iqE "^location: https://mock-23pass\.pass23-mock\.svc\.cluster\.local/verify\?"
+          echo "PASS /check /admin/secret (302 -> /verify)"
 
           # 5. GET /check?mode=nginx for /admin/secret -> still 302 (PASS23_LOCK_PROXY_MODE=true)
           LOCKED_CODE=$(curl -sS -o /dev/null -w "%{http_code}" \
@@ -470,6 +474,7 @@ jobs:
             -H "Sec-Fetch-Mode: navigate" \
             "http://127.0.0.1:12323/check?mode=nginx")
           test "${LOCKED_CODE}" -eq 302
+          echo "PASS /check?mode=nginx /admin/secret (302, PASS23_LOCK_PROXY_MODE enforced)"
 
           # 6. GET /check for /admin/secret (API JSON) -> 401
           ADMIN_API_CODE=$(curl -sS -o /dev/null -w "%{http_code}" \
@@ -480,6 +485,7 @@ jobs:
             -H "Accept: application/json" \
             http://127.0.0.1:12323/check)
           test "${ADMIN_API_CODE}" -eq 401
+          echo "PASS /check /admin/secret API JSON (401)"
 
           # 7. GET /_23pass_auth_nginx for /admin/secret -> 401 + X-23Pass-Redirect header
           NGINX_CODE=$(curl -sS -D /tmp/nginx.hdr -o /tmp/nginx.json -w "%{http_code}" \
@@ -491,8 +497,9 @@ jobs:
             -H "Sec-Fetch-Mode: navigate" \
             http://127.0.0.1:12323/_23pass_auth_nginx)
           test "${NGINX_CODE}" -eq 401
-          grep -iE "^x-23pass-action: redirect\r?$" /tmp/nginx.hdr
-          grep -iE "^x-23pass-redirect: https://mock-23pass\.pass23-mock\.svc\.cluster\.local/verify\?" /tmp/nginx.hdr
+          tr -d '\r' < /tmp/nginx.hdr | grep -iqE "^x-23pass-action: redirect$"
+          tr -d '\r' < /tmp/nginx.hdr | grep -iqE "^x-23pass-redirect: https://mock-23pass\.pass23-mock\.svc\.cluster\.local/verify\?"
+          echo "PASS /_23pass_auth_nginx /admin/secret (401 + X-23Pass-Redirect)"
 
           echo "All live 23pass-authd HTTP enforcement assertions passed!"
 
